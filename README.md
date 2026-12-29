@@ -25,7 +25,7 @@ Follows the open positions of well-performing Hyperliquid wallets and sends Tele
    | `WHALE_WEBHOOK_SECRET` | link between Telegram and the Worker (optional) |
 
    Without the Telegram secrets the poller still collects data and sends nothing.
-3. The workflow `Smart Money Poller` runs only from `main`. GitHub's own `schedule` trigger is unreliable (runs are delayed or dropped), so use an external timer that calls the API:
+3. The primary poller runs on the owner's own VM (Alpine, OVH France): cron every 5 minutes under `flock`, with the secrets in `~/poller/.env` there; it sends the Telegram alerts and publishes the KV table. The `Smart Money Poller` workflow here is a **silent hourly backup** (its Telegram secrets are intentionally empty, so it never alerts) and can still be run manually from `main`:
 
    ```
    POST https://api.github.com/repos/<owner>/<repo>/actions/workflows/smart-money-poll.yml/dispatches
@@ -34,7 +34,7 @@ Follows the open positions of well-performing Hyperliquid wallets and sends Tele
    Content-Type: application/json
    {"ref":"main"}
    ```
-   A successful call answers HTTP 204. The workflow keeps a fallback cron every 6 hours.
+   A successful call answers HTTP 204. The workflow also runs hourly on its own schedule; GitHub schedule delays are acceptable for a backup.
 4. Optional: the Cloudflare Worker, see [docs/cloudflare-worker.md](docs/cloudflare-worker.md).
 
 A run takes about one minute. This repository is public, so GitHub-hosted runner minutes are free; in a private repository a run every 5 minutes would use up the free allowance in about a week.
