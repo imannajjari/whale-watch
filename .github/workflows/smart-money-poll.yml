@@ -33,12 +33,18 @@ jobs:
 
       - name: Fetch Stored Database
         run: |
-          if git ls-remote --exit-code --heads origin data/smart-money > /dev/null; then
+          git ls-remote --exit-code --heads origin data/smart-money > /dev/null 2>&1
+          rc=$?
+          if [ $rc -eq 0 ]; then
             git fetch origin data/smart-money
             git show origin/data/smart-money:smart_money.db > smart_money.db
+            stat -c %s smart_money.db > db_size_before.txt
             echo "Restored smart_money.db ($(stat -c %s smart_money.db) bytes)."
-          else
+          elif [ $rc -eq 2 ]; then
             echo "No data/smart-money branch yet; starting with a fresh database."
+          else
+            echo "ls-remote failed with rc=$rc; refusing to start from a fresh database."
+            exit 1
           fi
 
       - name: Build
@@ -60,6 +66,15 @@ jobs:
           if [ ! -f smart_money.db ]; then
             echo "No database file to persist."
             exit 0
+          fi
+
+          if [ -f db_size_before.txt ]; then
+            before=$(cat db_size_before.txt)
+            after=$(stat -c %s smart_money.db)
+            if [ "$before" -gt 1048576 ] && [ "$after" -lt $((before / 2)) ]; then
+              echo "Refusing to push: smart_money.db shrank from $before to $after bytes; the stored database may be corrupted. Keeping the branch as-is."
+              exit 1
+            fi
           fi
 
           git config user.name "github-actions[bot]"
