@@ -25,6 +25,12 @@ public sealed class SmartMoneySettings
     /// <summary>Records shadow outcomes for offline validation without impacting live decisions.</summary>
     public bool ShadowModeEnabled { get; set; } = true;
 
+    /// <summary>Records what copying large whale opens would have decided (shadow only); needs ShadowModeEnabled.</summary>
+    public bool WhaleCopyShadowEnabled { get; set; } = true;
+
+    /// <summary>Smallest whale order (USD) that becomes a whale-copy shadow row.</summary>
+    public decimal WhaleCopyMinFillUsd { get; set; } = 30000m;
+
     /// <summary>When true, smart-money confirmation actively adjusts aggregated confidence scores.</summary>
     public bool ConfirmationEnabled { get; set; } = false;
 

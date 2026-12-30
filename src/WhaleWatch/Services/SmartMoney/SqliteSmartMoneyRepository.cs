@@ -632,8 +632,8 @@ public sealed class SqliteSmartMoneyRepository(string connectionString = "Data S
             await connection.OpenAsync(cancellationToken);
             using var cmd = connection.CreateCommand();
             cmd.CommandText = @"
-                INSERT INTO shadow_outcomes (symbol, engine_direction, smart_money_stance, decision_at_utc, outcome_net_r, score_weighted_stance)
-                VALUES ($sym, $dir, $stance, $at, $r, $weighted);
+                INSERT INTO shadow_outcomes (symbol, engine_direction, smart_money_stance, decision_at_utc, outcome_net_r, score_weighted_stance, source, entry_price, stop_loss_price, take_profit_price, atr, timeframe, strategy_name)
+                VALUES ($sym, $dir, $stance, $at, $r, $weighted, $source, $entry, $sl, $tp, $atr, $tf, $strategy);
                 SELECT last_insert_rowid();";
             cmd.Parameters.AddWithValue("$weighted", (object?)record.ScoreWeightedStance ?? DBNull.Value);
             cmd.Parameters.AddWithValue("$sym", record.Symbol);
@@ -643,6 +643,13 @@ public sealed class SqliteSmartMoneyRepository(string connectionString = "Data S
             cmd.Parameters.AddWithValue("$r", record.OutcomeNetR.HasValue
                 ? record.OutcomeNetR.Value.ToString(CultureInfo.InvariantCulture)
                 : DBNull.Value);
+            cmd.Parameters.AddWithValue("$source", string.IsNullOrWhiteSpace(record.Source) ? "engine" : record.Source);
+            cmd.Parameters.AddWithValue("$entry", record.EntryPrice.HasValue ? record.EntryPrice.Value : (object)DBNull.Value);
+            cmd.Parameters.AddWithValue("$sl", record.StopLossPrice.HasValue ? record.StopLossPrice.Value : (object)DBNull.Value);
+            cmd.Parameters.AddWithValue("$tp", record.TakeProfitPrice.HasValue ? record.TakeProfitPrice.Value : (object)DBNull.Value);
+            cmd.Parameters.AddWithValue("$atr", record.Atr.HasValue ? record.Atr.Value : (object)DBNull.Value);
+            cmd.Parameters.AddWithValue("$tf", (object?)record.Timeframe ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("$strategy", (object?)record.StrategyName ?? DBNull.Value);
 
             object? scalar = await cmd.ExecuteScalarAsync(cancellationToken);
             return scalar is long id ? id : Convert.ToInt64(scalar, CultureInfo.InvariantCulture);
@@ -653,10 +660,21 @@ public sealed class SqliteSmartMoneyRepository(string connectionString = "Data S
         }
     }
 
-    public async Task<IReadOnlyList<ShadowOutcomeRecord>> GetShadowOutcomesAsync(
+    public Task<IReadOnlyList<ShadowOutcomeRecord>> GetShadowOutcomesAsync(
         string? symbol = null,
         int limit = 100,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default) =>
+        ReadShadowOutcomesAsync(symbol, null, limit, newestFirst: true, cancellationToken);
+
+    /// <summary>Rows without an outcome yet and with a trade plan attached, oldest first: the backfill queue.</summary>
+    public Task<IReadOnlyList<ShadowOutcomeRecord>> GetPendingShadowOutcomesAsync(
+        string? symbol = null,
+        int limit = 50,
+        CancellationToken cancellationToken = default) =>
+        ReadShadowOutcomesAsync(symbol, "outcome_net_r IS NULL AND entry_price IS NOT NULL", limit, newestFirst: false, cancellationToken);
+
+    /// <summary>Per-source totals of the shadow table for the forward comparison across shadow strategies.</summary>
+    public async Task<IReadOnlyList<ShadowOutcomeSummary>> GetShadowOutcomeSummaryAsync(CancellationToken cancellationToken = default)
     {
         await InitializeAsync(cancellationToken);
         await _lock.WaitAsync(cancellationToken);
@@ -665,16 +683,65 @@ public sealed class SqliteSmartMoneyRepository(string connectionString = "Data S
             using var connection = new SqliteConnection(_connectionString);
             await connection.OpenAsync(cancellationToken);
             using var cmd = connection.CreateCommand();
-            cmd.CommandText = string.IsNullOrWhiteSpace(symbol)
-                ? @"SELECT id, symbol, engine_direction, smart_money_stance, decision_at_utc, outcome_net_r, score_weighted_stance
-                    FROM shadow_outcomes
-                    ORDER BY decision_at_utc DESC
-                    LIMIT $lim;"
-                : @"SELECT id, symbol, engine_direction, smart_money_stance, decision_at_utc, outcome_net_r, score_weighted_stance
-                    FROM shadow_outcomes
-                    WHERE symbol = $sym
-                    ORDER BY decision_at_utc DESC
-                    LIMIT $lim;";
+            // outcome_net_r is stored as TEXT; cast it for the comparisons and the average.
+            cmd.CommandText = @"
+                SELECT source,
+                       COUNT(*),
+                       SUM(CASE WHEN outcome_net_r IS NOT NULL THEN 1 ELSE 0 END),
+                       SUM(CASE WHEN CAST(outcome_net_r AS REAL) > 0 THEN 1 ELSE 0 END),
+                       AVG(CAST(outcome_net_r AS REAL))
+                FROM shadow_outcomes
+                GROUP BY source
+                ORDER BY source;";
+
+            using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
+            var list = new List<ShadowOutcomeSummary>();
+            while (await reader.ReadAsync(cancellationToken))
+            {
+                list.Add(new ShadowOutcomeSummary(
+                    reader.GetString(0),
+                    reader.GetInt32(1),
+                    reader.GetInt32(2),
+                    reader.GetInt32(3),
+                    reader.IsDBNull(4) ? null : reader.GetDouble(4)));
+            }
+            return list;
+        }
+        finally
+        {
+            _lock.Release();
+        }
+    }
+
+    private async Task<IReadOnlyList<ShadowOutcomeRecord>> ReadShadowOutcomesAsync(
+        string? symbol,
+        string? extraWhere,
+        int limit,
+        bool newestFirst,
+        CancellationToken cancellationToken)
+    {
+        await InitializeAsync(cancellationToken);
+        await _lock.WaitAsync(cancellationToken);
+        try
+        {
+            using var connection = new SqliteConnection(_connectionString);
+            await connection.OpenAsync(cancellationToken);
+            using var cmd = connection.CreateCommand();
+
+            var where = new List<string>();
+            if (!string.IsNullOrWhiteSpace(symbol))
+                where.Add("symbol = $sym");
+            if (!string.IsNullOrWhiteSpace(extraWhere))
+                where.Add(extraWhere);
+            string whereSql = where.Count > 0 ? "WHERE " + string.Join(" AND ", where) : string.Empty;
+
+            cmd.CommandText = $@"
+                SELECT id, symbol, engine_direction, smart_money_stance, decision_at_utc, outcome_net_r, score_weighted_stance,
+                       source, entry_price, stop_loss_price, take_profit_price, atr, timeframe, strategy_name
+                FROM shadow_outcomes
+                {whereSql}
+                ORDER BY decision_at_utc {(newestFirst ? "DESC" : "ASC")}
+                LIMIT $lim;";
             if (!string.IsNullOrWhiteSpace(symbol))
                 cmd.Parameters.AddWithValue("$sym", symbol);
             cmd.Parameters.AddWithValue("$lim", Math.Max(1, limit));
@@ -690,7 +757,14 @@ public sealed class SqliteSmartMoneyRepository(string connectionString = "Data S
                     reader.GetString(3),
                     DateTimeOffset.Parse(reader.GetString(4), CultureInfo.InvariantCulture),
                     reader.IsDBNull(5) ? null : ParseDecimal(reader.GetString(5)),
-                    reader.IsDBNull(6) ? null : reader.GetString(6)));
+                    reader.IsDBNull(6) ? null : reader.GetString(6),
+                    reader.IsDBNull(7) ? "engine" : reader.GetString(7),
+                    reader.IsDBNull(8) ? null : reader.GetDouble(8),
+                    reader.IsDBNull(9) ? null : reader.GetDouble(9),
+                    reader.IsDBNull(10) ? null : reader.GetDouble(10),
+                    reader.IsDBNull(11) ? null : reader.GetDouble(11),
+                    reader.IsDBNull(12) ? null : reader.GetString(12),
+                    reader.IsDBNull(13) ? null : reader.GetString(13)));
             }
 
             return list;
@@ -850,21 +924,36 @@ public sealed class SqliteSmartMoneyRepository(string connectionString = "Data S
         SqliteConnection connection,
         CancellationToken cancellationToken)
     {
-        bool hasColumn = false;
+        var columns = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         using (var pragma = connection.CreateCommand())
         {
             pragma.CommandText = "PRAGMA table_info(shadow_outcomes);";
             using var reader = await pragma.ExecuteReaderAsync(cancellationToken);
             while (await reader.ReadAsync(cancellationToken))
-                hasColumn |= string.Equals(reader.GetString(1), "score_weighted_stance", StringComparison.OrdinalIgnoreCase);
+                columns.Add(reader.GetString(1));
         }
 
-        if (hasColumn)
-            return;
+        var additions = new (string Column, string Sql)[]
+        {
+            ("score_weighted_stance", "ALTER TABLE shadow_outcomes ADD COLUMN score_weighted_stance TEXT NULL;"),
+            ("source", "ALTER TABLE shadow_outcomes ADD COLUMN source TEXT NOT NULL DEFAULT 'engine';"),
+            ("entry_price", "ALTER TABLE shadow_outcomes ADD COLUMN entry_price REAL NULL;"),
+            ("stop_loss_price", "ALTER TABLE shadow_outcomes ADD COLUMN stop_loss_price REAL NULL;"),
+            ("take_profit_price", "ALTER TABLE shadow_outcomes ADD COLUMN take_profit_price REAL NULL;"),
+            ("atr", "ALTER TABLE shadow_outcomes ADD COLUMN atr REAL NULL;"),
+            ("timeframe", "ALTER TABLE shadow_outcomes ADD COLUMN timeframe TEXT NULL;"),
+            ("strategy_name", "ALTER TABLE shadow_outcomes ADD COLUMN strategy_name TEXT NULL;"),
+        };
 
-        using var alter = connection.CreateCommand();
-        alter.CommandText = "ALTER TABLE shadow_outcomes ADD COLUMN score_weighted_stance TEXT NULL;";
-        await alter.ExecuteNonQueryAsync(cancellationToken);
+        foreach (var (column, sql) in additions)
+        {
+            if (columns.Contains(column))
+                continue;
+
+            using var alter = connection.CreateCommand();
+            alter.CommandText = sql;
+            await alter.ExecuteNonQueryAsync(cancellationToken);
+        }
     }
 
     private static decimal ParseDecimal(string value) =>
