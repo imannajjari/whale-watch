@@ -174,4 +174,24 @@ public sealed class HyperliquidSmartMoneySourceTests
         Assert.Contains(orders, o => o.Symbol == "ETHUSDT" && o.OrderKind == "StopLoss" && o.Price == 2151.3m && o.IsTrigger);
         Assert.Contains(orders, o => o.Symbol == "PEPEUSDT" && o.OrderKind == "TakeProfitLimit" && o.Price == 0.015m && o.Size == 200000m);
     }
+
+    [Fact]
+    public async Task GetHourlyCandlesAsync_AsksForTheRangeAndReturnsBarsInTimeOrder()
+    {
+        var handler = new RecordingHttpHandler(_ => (HttpStatusCode.OK, """
+            [{"t":7200000,"T":10799999,"s":"ETH","i":"1h","o":"2","c":"2.5","h":"3","l":"1","v":"9","n":4},
+             {"t":3600000,"T":7199999,"s":"ETH","i":"1h","o":"1","c":"2","h":"2.2","l":"0.9","v":"9","n":4}]
+            """));
+        using var http = new HttpClient(handler);
+        var source = new HyperliquidSmartMoneySource(http, new SmartMoneySettings());
+
+        var bars = await source.GetHourlyCandlesAsync("ETH", DateTimeOffset.FromUnixTimeSeconds(3600), DateTimeOffset.FromUnixTimeSeconds(10800));
+
+        Assert.Equal(
+            [new HourlyCandle(DateTimeOffset.FromUnixTimeSeconds(3600), 2.2, 0.9, 2), new HourlyCandle(DateTimeOffset.FromUnixTimeSeconds(7200), 3, 1, 2.5)],
+            bars);
+        string body = Assert.Single(handler.Requests).Body;
+        Assert.Contains("\"type\":\"candleSnapshot\"", body);
+        Assert.Contains("\"req\":{\"coin\":\"ETH\",\"interval\":\"1h\",\"startTime\":3600000,\"endTime\":10800000}", body);
+    }
 }

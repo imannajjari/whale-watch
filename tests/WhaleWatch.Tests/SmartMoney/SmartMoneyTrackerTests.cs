@@ -419,6 +419,36 @@ public sealed class SmartMoneyTrackerTests : IDisposable
         Assert.Contains("(4 fills)", close);
     }
 
+    [Fact]
+    public async Task PollOnceAsync_OneOrderFilledInParts_StoresTheWholeSizeOnce()
+    {
+        var now = new DateTimeOffset(2026, 12, 30, 12, 0, 0, TimeSpan.Zero);
+        long fillMs = now.AddMinutes(-5).ToUnixTimeMilliseconds();
+        var source = new FakeSmartMoneySource
+        {
+            Leaderboard = [new TrackedWallet("0xw1", 100000m, 10000m, 0.2m, 50000m, 500000m, now)],
+            FillsByWallet =
+            {
+                ["0xw1"] =
+                [
+                    new WalletFillEvent("0xw1", "ETH", "Open Long", 1m, 3000m, fillMs, 0m, 0m, "h1"),
+                    new WalletFillEvent("0xw1", "ETH", "Open Long", 3m, 3004m, fillMs, 1m, 0m, "h1")
+                ]
+            }
+        };
+
+        using var repo = new SqliteSmartMoneyRepository($"Data Source={_dbPath}");
+        var tracker = new SmartMoneyTracker(source, repo, new WalletQualityFilter(), WhaleSettings(), new FixedTimeProvider(now));
+
+        await tracker.PollOnceAsync();
+        var second = await tracker.PollOnceAsync();
+
+        var stored = Assert.Single(await repo.GetRecentEventsAsync());
+        Assert.Equal(4m, stored.Size);
+        Assert.Equal(3003m, stored.Price);
+        Assert.Equal(0, second.NewEventsCount);
+    }
+
     private static SmartMoneySettings WhaleSettings() => new()    {
         Enabled = true,
         MinClosedTrades = 0,

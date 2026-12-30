@@ -54,7 +54,8 @@ public static class Program
 
         var tracker = new SmartMoneyTracker(
             source, repo, new WalletQualityFilter(), config.SmartMoney,
-            TimeProvider.System, notifier, config.Telegram);
+            TimeProvider.System, notifier, config.Telegram,
+            new WhaleCopyShadowRecorder(source, repo, config.SmartMoney));
         var result = await tracker.PollOnceAsync(cancellationToken);
 
         foreach (string warning in result.Warnings)

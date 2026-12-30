@@ -17,7 +17,8 @@ public sealed class SmartMoneyTracker(
     SmartMoneySettings settings,
     TimeProvider? timeProvider = null,
     ITelegramNotifier? telegramNotifier = null,
-    TelegramSettings? telegramSettings = null)
+    TelegramSettings? telegramSettings = null,
+    WhaleCopyShadowRecorder? whaleCopyRecorder = null)
 {
     private readonly ISmartMoneySource _source = source ?? throw new ArgumentNullException(nameof(source));
     private readonly ISmartMoneyRepository _repository = repository ?? throw new ArgumentNullException(nameof(repository));
@@ -26,6 +27,7 @@ public sealed class SmartMoneyTracker(
     private readonly TimeProvider _time = timeProvider ?? TimeProvider.System;
     private readonly ITelegramNotifier? _telegram = telegramNotifier;
     private readonly TelegramSettings? _telegramSettings = telegramSettings;
+    private readonly WhaleCopyShadowRecorder? _whaleCopyRecorder = whaleCopyRecorder;
     private readonly WhaleAlertFormatter _whaleFormatter = new(telegramSettings?.DisplayTimeZone);
     private readonly WalletTrackRecordCalculator _trackRecords = new(settings);
 
@@ -138,6 +140,19 @@ public sealed class SmartMoneyTracker(
             await NotifyWhaleEventsAsync(wallet.Address, newlyInserted, currentPositions, protectiveOrders, cancellationToken);
         }
 
+        if (_whaleCopyRecorder != null && newlyInserted.Count > 0)
+        {
+            try
+            {
+                await _whaleCopyRecorder.RecordCopyCandidatesAsync(
+                    newlyInserted, previousPositions, currentPositions, _time.GetUtcNow(), cancellationToken);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+            {
+                warnings.Add($"Wallet {wallet.Address}: whale copy shadow recording failed: {ex.Message}");
+            }
+        }
+
         await SaveTrackRecordAsync(wallet.Address, fills, currentPositions, cancellationToken);
 
         return newlyInserted.Count;
@@ -219,7 +234,7 @@ public sealed class SmartMoneyTracker(
         long lookbackWindowMs = Math.Max(_settings.PollIntervalSeconds * 2L, 3600L) * 1000L;
         long cutoffMs = now.ToUnixTimeMilliseconds() - lookbackWindowMs;
 
-        foreach (var fill in fills)
+        foreach (var fill in PartialFillMerger.Merge(fills))
         {
             if (fill.TimestampMs < cutoffMs)
                 continue;

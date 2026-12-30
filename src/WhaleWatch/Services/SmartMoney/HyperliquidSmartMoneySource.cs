@@ -16,7 +16,7 @@ public sealed class HyperliquidSmartMoneySource(
     HttpClient httpClient,
     SmartMoneySettings settings,
     TimeSpan? retryDelay = null,
-    TimeProvider? timeProvider = null) : ISmartMoneySource
+    TimeProvider? timeProvider = null) : ISmartMoneySource, ICandleSource
 {
     public const int MaxRetries = 4;
 
@@ -231,6 +231,41 @@ public sealed class HyperliquidSmartMoneySource(
         }
 
         return orders;
+    }
+
+    public async Task<IReadOnlyList<HourlyCandle>> GetHourlyCandlesAsync(
+        string coin,
+        DateTimeOffset fromUtc,
+        DateTimeOffset toUtc,
+        CancellationToken cancellationToken = default)
+    {
+        string payload = JsonSerializer.Serialize(new
+        {
+            type = "candleSnapshot",
+            req = new
+            {
+                coin,
+                interval = "1h",
+                startTime = fromUtc.ToUnixTimeMilliseconds(),
+                endTime = toUtc.ToUnixTimeMilliseconds()
+            }
+        });
+        using var response = await SendInfoPostAsync(payload, cancellationToken);
+        response.EnsureSuccessStatusCode();
+
+        string json = await response.Content.ReadAsStringAsync(cancellationToken);
+        using var doc = JsonDocument.Parse(json);
+        if (doc.RootElement.ValueKind != JsonValueKind.Array)
+            return [];
+
+        return doc.RootElement.EnumerateArray()
+            .Select(bar => new HourlyCandle(
+                DateTimeOffset.FromUnixTimeMilliseconds((long)ReadDecimal(bar, "t")),
+                (double)ReadDecimal(bar, "h"),
+                (double)ReadDecimal(bar, "l"),
+                (double)ReadDecimal(bar, "c")))
+            .OrderBy(bar => bar.OpenTimeUtc)
+            .ToList();
     }
 
     private static string ClassifyOrderKind(string orderType)
